@@ -210,6 +210,51 @@ impl SmallOrbitTable {
         })
     }
 
+    /// The whole table as little-endian `u64` tokens for an external
+    /// canonicalizer: header, word groups (as `tlx_orbit_ctx`), then every
+    /// plan group with its `num_perms` plans in `export_plan` bytecode.
+    /// `None` if a plan kind has no bytecode (sorted, maps, handles).
+    pub(in crate::enc::model) fn export_tokens(&self) -> Option<Vec<u64>> {
+        fn bytes_to_tokens(out: &mut Vec<u64>, b: &[u8]) {
+            out.push(b.len() as u64);
+            for c in b.chunks(8) {
+                let mut w = [0u8; 8];
+                w[..c.len()].copy_from_slice(c);
+                out.push(u64::from_le_bytes(w));
+            }
+        }
+        fn raw<T>(s: &[T]) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
+        }
+        let mut t = vec![self.num_perms as u64, self.layout_words as u64, self.word_offsets.len() as u64, self.plan_groups.len() as u64];
+        t.extend(self.word_offsets.iter().map(|&o| o as u64));
+        bytes_to_tokens(&mut t, raw(&self.word_perms));
+        bytes_to_tokens(&mut t, raw(self.pool.shifts()));
+        bytes_to_tokens(&mut t, raw(self.pool.lut8s()));
+        bytes_to_tokens(&mut t, raw(self.pool.lut8_data()));
+        bytes_to_tokens(&mut t, raw(self.pool.wide_ops()));
+        bytes_to_tokens(&mut t, raw(self.pool.wide_data()));
+        for (off, w, perms) in self.plan_groups.iter() {
+            t.push(*off as u64);
+            t.push(*w as u64);
+            for p in perms.iter() {
+                export_plan(p, &mut t)?;
+            }
+        }
+        Some(t)
+    }
+
+    /// Word groups and plan groups (offset, words) for diagnostics.
+    pub(in crate::enc::model) fn describe(&self) -> String {
+        format!(
+            "perms={} words={} word_groups={:?} plan_groups={:?}",
+            self.num_perms,
+            self.layout_words,
+            self.word_offsets,
+            self.plan_groups.iter().map(|(o, w, ps)| (*o, *w, ps.first().map(plan_kind).unwrap_or_default())).collect::<Vec<_>>()
+        )
+    }
+
     /// Exact conservative retained footprint of this table in bytes.
     pub(super) fn retained_bytes(&self) -> usize {
         let w = self.word_offsets.len() * size_of::<u32>() + self.word_perms.len() * size_of::<WordPerm>();
@@ -304,4 +349,100 @@ impl SmallOrbitTable {
     pub(super) fn active_word_ranges(&self) -> Vec<std::ops::Range<usize>> {
         self.word_offsets.iter().map(|&o| o as usize..o as usize + 1).chain(self.plan_groups.iter().map(|&(o, w, _)| o..o + w)).collect()
     }
+}
+
+fn plan_kind(p: &PermPlan) -> String {
+    match p {
+        PermPlan::Copy(n) => format!("Copy{n}"),
+        PermPlan::Atom(_) => "Atom".into(),
+        PermPlan::Flat(ops) => format!("Flat{}", ops.len()),
+        PermPlan::Bitset { words, .. } => format!("Bitset{words}"),
+        PermPlan::Slots { src, dst, plans } => format!(
+            "Slots[{}]",
+            src.iter()
+                .zip(dst.iter())
+                .zip(plans.iter())
+                .map(|((s, d), p)| format!("{s}->{d}:{}", plan_kind(p)))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        PermPlan::Union { arms, .. } => format!("Union[{}]", arms.iter().map(plan_kind).collect::<Vec<_>>().join("|")),
+        PermPlan::Map { .. } => "Map".into(),
+        PermPlan::MapBits { .. } => "MapBits".into(),
+        PermPlan::Sorted { .. } => "Sorted".into(),
+        PermPlan::Seq { .. } => "Seq".into(),
+        PermPlan::SeqBits { .. } => "SeqBits".into(),
+        PermPlan::SortedMap { .. } => "SortedMap".into(),
+        PermPlan::Dyn(..) => "Dyn".into(),
+        PermPlan::Ref(..) => "Ref".into(),
+    }
+}
+
+/// Bytecode of a plan: `Copy [0 n]`, `Atom [1 len map..]`, `Flat [2 nops op..]`,
+/// `Bitset [3 words len map..]`, `Slots [4 n (src dst plan)..]`,
+/// `Union [5 words narms arm..]`. Flat ops: `Zero [0 dst len]`,
+/// `Copy [1 src dst len]`, `Atom [2 src dst len map..]`,
+/// `BitCopy [3 sw ss sb dw ds db]`, `BitAtom [4 sw ss sb dw ds db len map..]`,
+/// `BitPerm [5 sw ss sb dw ds db len map..]`.
+fn export_plan(p: &PermPlan, t: &mut Vec<u64>) -> Option<()> {
+    use tlx_layout::permute::FlatOp;
+    let pos = |t: &mut Vec<u64>, b: &tlx_layout::pack::BitPos| t.extend([b.word as u64, b.shift as u64, b.bits as u64]);
+    match p {
+        PermPlan::Copy(n) => t.extend([0, *n as u64]),
+        PermPlan::Atom(m) => {
+            t.extend([1, m.len() as u64]);
+            t.extend(m.iter().copied());
+        }
+        PermPlan::Flat(ops) => {
+            t.extend([2, ops.len() as u64]);
+            for op in ops.iter() {
+                match op {
+                    FlatOp::Zero { dst, len } => t.extend([0, *dst as u64, *len as u64]),
+                    FlatOp::Copy { src, dst, len } => t.extend([1, *src as u64, *dst as u64, *len as u64]),
+                    FlatOp::Atom { src, dst, map } => {
+                        t.extend([2, *src as u64, *dst as u64, map.len() as u64]);
+                        t.extend(map.iter().copied());
+                    }
+                    FlatOp::BitCopy { src, dst } => {
+                        t.push(3);
+                        pos(t, src);
+                        pos(t, dst);
+                    }
+                    FlatOp::BitAtom { src, dst, map } => {
+                        t.push(4);
+                        pos(t, src);
+                        pos(t, dst);
+                        t.push(map.len() as u64);
+                        t.extend(map.iter().copied());
+                    }
+                    FlatOp::BitPerm { src, dst, map } => {
+                        t.push(5);
+                        pos(t, src);
+                        pos(t, dst);
+                        t.push(map.len() as u64);
+                        t.extend(map.iter().map(|&x| x as u64));
+                    }
+                }
+            }
+        }
+        PermPlan::Bitset { map, words } => {
+            t.extend([3, *words as u64, map.len() as u64]);
+            t.extend(map.iter().map(|&x| x as u64));
+        }
+        PermPlan::Slots { src, dst, plans } => {
+            t.extend([4, src.len() as u64]);
+            for ((s, d), q) in src.iter().zip(dst.iter()).zip(plans.iter()) {
+                t.extend([*s as u64, *d as u64]);
+                export_plan(q, t)?;
+            }
+        }
+        PermPlan::Union { arms, words } => {
+            t.extend([5, *words as u64, arms.len() as u64]);
+            for a in arms.iter() {
+                export_plan(a, t)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
 }
