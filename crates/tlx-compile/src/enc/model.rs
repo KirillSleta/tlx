@@ -36,9 +36,38 @@ mod codec;
 /// width (`meta.txt`), for an external GPU explorer that links the generated
 /// `model.c`. The table is the one `tlxc_small_orbit_fp` reads, without the
 /// `ORBIT_MAX_WORDS` limit of the C ABI.
-fn gpu_export(dir: &std::path::Path, words: usize, fp: &Fingerprint) {
+fn gpu_export(dir: &std::path::Path, words: usize, fp: &Fingerprint, base: &InterpModel) {
     let _ = std::fs::create_dir_all(dir);
     let mut meta = format!("words {words}\n");
+    // What the configuration asks to check beyond invariants: an explorer
+    // that checks only invariants must refuse a spec with any of these
+    // rather than report "no error" for checks it did not make.
+    let mut checks = Vec::new();
+    if !base.live.is_empty() {
+        checks.push("liveness");
+    }
+    if !base.action_property_names().is_empty() {
+        checks.push("action-properties");
+    }
+    if base.has_init_properties() {
+        checks.push("init-properties");
+    }
+    if base.has_postconditions() {
+        checks.push("postcondition");
+    }
+    if base.check_deadlock {
+        checks.push("deadlock");
+    }
+    if base.has_constraints() {
+        checks.push("constraint");
+    }
+    if base.has_action_constraints() {
+        checks.push("action-constraint");
+    }
+    if base.has_view() {
+        checks.push("view");
+    }
+    meta.push_str(&format!("checks {}\n", if checks.is_empty() { "invariants".into() } else { checks.join(",") }));
     match fp {
         Fingerprint::Words => meta.push_str("fp words\n"),
         Fingerprint::Symmetry { engine, .. } => match engine.small_table().map(|t| (t, t.export_tokens())) {
@@ -552,7 +581,7 @@ impl EncModel {
             Box::new([])
         };
         if let Some(dir) = tlx_base::knobs::Env::process().string("TLX_GPU_EXPORT") {
-            gpu_export(std::path::Path::new(&dir), layout.words, &fp);
+            gpu_export(std::path::Path::new(&dir), layout.words, &fp, &base);
         }
         let can_dedup = !settings.paranoid
             && settings.inject.is_none()

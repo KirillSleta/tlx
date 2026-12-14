@@ -592,6 +592,11 @@ impl InterpModel {
         !self.init_props.is_empty()
     }
 
+    /// Whether the configuration names a POSTCONDITION.
+    pub fn has_postconditions(&self) -> bool {
+        !self.postconditions.is_empty()
+    }
+
     /// Whether `cmp_tlc(p(v), q(v))` is guaranteed error-free across this
     /// model's `SYMMETRY` group for state variable `var_idx` (reused by
     /// `tlx-compile` for `Dyn`/escape orbit-safety checks without duplicating

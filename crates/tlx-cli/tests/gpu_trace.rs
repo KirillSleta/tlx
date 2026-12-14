@@ -136,3 +136,30 @@ fn enabledness_functions_agree_with_the_actions() {
     assert!(actions >= 2, "{actions} actions");
     assert_eq!(model.matches("static int en_").count(), actions, "one enabledness function per action");
 }
+
+/// `TLX_GPU_EXPORT` writes what the configuration checks besides invariants
+/// (`checks` in `meta.txt`), so that an explorer checking invariants only can
+/// refuse the rest: `invariants` for the invariant-only configuration, the
+/// list of the other checks otherwise.
+#[test]
+fn export_names_the_checks_of_the_configuration() {
+    let dir = tlx_testkit::TempDir::new("gpu-export-checks");
+    std::fs::write(
+        dir.join("G.tla"),
+        SPEC.replace("====", "Live == <>(owner # \"none\")\nStep == [][owner' # \"none\" => owner = \"none\"]_owner\n===="),
+    )
+    .unwrap();
+    let cases: [(&str, &str); 4] = [
+        (CFG, "invariants"),
+        ("CONSTANTS\n    P = {a, b}\nINIT Init\nNEXT Next\nINVARIANT NoOwnerGone\n", "deadlock"),
+        ("CONSTANTS\n    P = {a, b}\nINIT Init\nNEXT Next\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n", "liveness"),
+        ("CONSTANTS\n    P = {a, b}\nINIT Init\nNEXT Next\nPROPERTY Step\nCHECK_DEADLOCK FALSE\n", "action-properties"),
+    ];
+    for (i, (cfg, want)) in cases.iter().enumerate() {
+        std::fs::write(dir.join("G.cfg"), cfg).unwrap();
+        let export = dir.join(format!("export{i}"));
+        run_tlx(&dir, &["check", "G.tla", "-tlc", "-workers", "1", "-compile"], &[("TLX_GPU_EXPORT", export.to_str().unwrap())]);
+        let meta = std::fs::read_to_string(export.join("meta.txt")).unwrap();
+        assert!(meta.lines().any(|l| l == format!("checks {want}")), "case {i}: want `checks {want}`:\n{meta}");
+    }
+}
