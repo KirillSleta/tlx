@@ -86,6 +86,10 @@ Options shared with TLC (same names and meaning):
                        minutes (default 30, as TLC; 0: never), at the end of
                        a level of the search; it is removed when the run
                        ends, kept when the run is killed or interrupted
+  -gpu-trace FILE DIR  instead of a search, replay the counterexample that the
+                       GPU explorer wrote to FILE on the layout exported to
+                       DIR (TLX_GPU_EXPORT=DIR) and report it as tlx reports
+                       a violation (with -compile; -dumpTrace applies)
   -recover DIR         continue the run whose checkpoint is in metadir DIR
                        (same spec, configuration, mode and tlx binary; any
                        number of workers): same results, counts and depth

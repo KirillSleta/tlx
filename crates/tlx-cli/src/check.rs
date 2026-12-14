@@ -291,6 +291,13 @@ fn run(prepared: Prepared, started: Instant) -> ExitCode {
         checkpoint: opts.checkpoint.clone(),
         render: a.render_opts(),
     };
+    if let Some((file, dir)) = a.gpu_trace.clone() {
+        if !a.compile {
+            out::error(code::GENERAL, "-gpu-trace needs the compiled tier (it decodes the GPU's encodings)");
+            return ExitCode::from(EXIT_GENERAL_ERROR);
+        }
+        return gpu_trace(Arc::new(model), &file, &dir, &run);
+    }
     if a.compile {
         print_start(&recovery);
         let base = Arc::new(model);
@@ -336,6 +343,9 @@ fn run(prepared: Prepared, started: Instant) -> ExitCode {
         } else {
             None
         };
+        if let Some(path) = tlx_base::knobs::Env::process().string("TLX_GPU_TRACE_OUT") {
+            write_gpu_trace(&m, &r, std::path::Path::new(&path));
+        }
         return finish_with_traces(&m, r, saved_traces, &run);
     }
     print_start(&recovery);
@@ -439,4 +449,104 @@ fn warn_ignored_flags(a: &Args) {
     if !simulation && a.depth_given {
         out::warning(code::GENERAL, "-depth has no effect without -simulate or -generate.");
     }
+}
+
+/// `TLX_GPU_TRACE_OUT=FILE`: the counterexample of an invariant violation of
+/// this compiled search in the format of the GPU explorer's `--trace`, for
+/// tests of `-gpu-trace` without a GPU. Nothing is written for other outcomes.
+fn write_gpu_trace(m: &tlx_compile::enc::EncModel, r: &Report<tlx_compile::enc::EState>, path: &std::path::Path) {
+    let Outcome::InvariantViolated(name) = &r.outcome else { return };
+    let names = m.action_names();
+    let mut text = format!("# tlx-gpu trace v1: words {}, invariant {name}\n", m.layout.words);
+    for (i, step) in r.trace.iter().enumerate() {
+        match step.action {
+            None => text += &format!("{} init -", i + 1),
+            Some(a) => text += &format!("{} {a} {}", i + 1, names.get(a as usize).map_or("?", |s| s.as_str())),
+        }
+        for w in step.state.words() {
+            text += &format!(" {w:016x}");
+        }
+        text.push('\n');
+    }
+    if let Err(e) = std::fs::write(path, text) {
+        out::error(code::GENERAL, &format!("TLX_GPU_TRACE_OUT {}: {e}", path.display()));
+    }
+}
+
+/// `-gpu-trace FILE DIR`: the counterexample of the GPU explorer (FILE, see
+/// `explore.cu --trace`), replayed by `tlx_compile::enc::replay_gpu_trace` on
+/// the layout exported to DIR, and reported as a search that found it.
+/// FILE: a header line `# tlx-gpu trace v1: words W, invariant NAME`, then
+/// one line per state, `<depth> init - <words>` or `<depth> <action index>
+/// <action name> <words>` (words in hex).
+fn gpu_trace(base: Arc<InterpModel>, file: &std::path::Path, dir: &std::path::Path, run: &Run) -> ExitCode {
+    let fail = |e: String| {
+        out::error(code::GENERAL, &format!("-gpu-trace {}: {e}", file.display()));
+        ExitCode::from(EXIT_GENERAL_ERROR)
+    };
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => return fail(e.to_string()),
+    };
+    let mut lines = text.lines();
+    let Some(invariant) =
+        lines.next().and_then(|h| h.strip_prefix("# tlx-gpu trace v1: ")).and_then(|h| h.split(", invariant ").nth(1)).map(str::to_string)
+    else {
+        return fail("not a tlx-gpu trace (no v1 header)".into());
+    };
+    let mut steps = Vec::new();
+    for (n, line) in lines.enumerate() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 3 {
+            return fail(format!("line {}: too few fields", n + 2));
+        }
+        let (action, first_word) = if f[1] == "init" {
+            (None, 3)
+        } else {
+            match f[1].parse::<u32>() {
+                Ok(a) => (Some(a), 3),
+                Err(_) => return fail(format!("line {}: bad action index {:?}", n + 2, f[1])),
+            }
+        };
+        let words: Result<Vec<u64>, _> = f[first_word..].iter().map(|w| u64::from_str_radix(w, 16)).collect();
+        match words {
+            Ok(words) => steps.push(tlx_compile::enc::GpuStep { action, words }),
+            Err(e) => return fail(format!("line {}: {e}", n + 2)),
+        }
+    }
+    if !base.invariant_names().contains(&invariant) {
+        return fail(format!("the spec has no invariant {invariant:?}"));
+    }
+    let (m, trace) = match tlx_compile::enc::replay_gpu_trace(base, dir, &steps) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
+    };
+    // The violation must hold on the replayed state, not only on the GPU's.
+    let last = &trace.last().expect("a replayed trace is not empty").state;
+    let names = m.invariant_names().to_vec();
+    match m.check_invariants(last) {
+        Ok(Some(i)) if names.get(i) == Some(&invariant) => {}
+        Ok(other) => {
+            let got = other.and_then(|i| names.get(i).cloned());
+            return fail(format!("the replayed last state violates {got:?}, the GPU reported {invariant:?}"));
+        }
+        Err(e) => return fail(format!("checking the invariants on the replayed last state: {}", e.message)),
+    }
+    let depth = trace.len() as u32;
+    let r = Report {
+        stats: tlx_runtime::Stats { depth, ..Default::default() },
+        outcome: Outcome::InvariantViolated(invariant),
+        in_init: depth == 1,
+        trace,
+        trace_note: None,
+        trace_store_full: false,
+        continued: Vec::new(),
+        elapsed: std::time::Duration::ZERO,
+        live_witness: None,
+        live_graph: None,
+        live_error: None,
+        live_atoms_ok: false,
+        coverage: None,
+    };
+    finish(&m, r, run)
 }

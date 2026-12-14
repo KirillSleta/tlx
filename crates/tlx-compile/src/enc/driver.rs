@@ -164,6 +164,13 @@ fn run_check(
         }
         m.speculation = spec.encode(attempt);
         m.checkpoint_store = spec.store.clone();
+        if let Some(dir) = tlx_base::knobs::Env::process().string("TLX_GPU_EXPORT") {
+            // The layout files of this attempt, as a checkpoint has them: a
+            // later attempt (after a layout miss) overwrites them, so the
+            // directory ends with those of the final layout, the one the
+            // explorer's model.c and orbit.bin are of.
+            gpu_export_layout(std::path::Path::new(&dir), &m);
+        }
         if tlx_base::diag::enabled(Topic::Coverage) {
             if let Some((_, old)) = &resume {
                 for (i, (a, b)) in old.vars.iter().zip(&m.layout.vars).enumerate().filter(|(_, (a, b))| a != b) {
@@ -285,6 +292,90 @@ fn run_check(
         resume = resume_point.map(|c| (c, m.layout.clone()));
     }
     unreachable!()
+}
+
+/// One step of a counterexample found by an external explorer on the
+/// encodings of a `TLX_GPU_EXPORT` run: the action that produced the state
+/// (`None` for an initial state) and the state's words.
+pub struct GpuStep {
+    pub action: Option<u32>,
+    pub words: Vec<u64>,
+}
+
+/// Rebuild the counterexample `steps` of an external explorer as states of
+/// the model of the layout exported to `dir` (`TLX_GPU_EXPORT`): the model is
+/// built from the exported shapes, `Dyn` interner and value store, as a
+/// recovered run builds it. Every step is re-executed, not trusted: the
+/// initial state must be one Init produces, and every next state a
+/// successor of the previous one by the recorded action, with the recorded
+/// words. Err names the first step that is not.
+pub fn replay_gpu_trace(
+    base: Arc<InterpModel>,
+    dir: &std::path::Path,
+    steps: &[GpuStep],
+) -> Result<(EncModel, Vec<tlx_runtime::TraceStep<EState>>), String> {
+    let read = |name: &str| std::fs::read(dir.join(format!("layout.{name}"))).ok();
+    let files: Vec<(&str, Option<Vec<u8>>)> = [SPECULATION_FILE, DYN_FILE, STORE_FILE].iter().map(|n| (*n, read(n))).collect();
+    let file = |name: &str| files.iter().find(|(n, _)| *n == name).and_then(|(_, b)| b.as_deref());
+    if file(SPECULATION_FILE).is_none() {
+        return Err(format!("{}: no layout.{SPECULATION_FILE} (not a TLX_GPU_EXPORT directory)", dir.display()));
+    }
+    let settings = Settings::global();
+    let (mut spec, attempt) = recovered_speculation(&base, None, settings.escape, settings.value_store_bytes(usize::MAX), file)?;
+    let m = spec.model(&base, settings, attempt);
+    let w = m.layout.words;
+    let Some(first) = steps.first() else { return Err("the trace is empty".into()) };
+    for (i, st) in steps.iter().enumerate() {
+        if st.words.len() != w {
+            return Err(format!("trace step {}: {} words, the exported layout has {w}", i + 1, st.words.len()));
+        }
+    }
+    if first.action.is_some() {
+        return Err("trace step 1 is not an initial state".into());
+    }
+    use tlx_runtime::Model;
+    let mut init = None;
+    m.init_states(&mut |s| {
+        if init.is_none() && s.words() == &first.words[..] {
+            init = Some(s);
+        }
+    })
+    .map_err(|e| format!("evaluating Init: {}", e.message))?;
+    let Some(init) = init else { return Err("trace step 1: no initial state has these words".into()) };
+    let mut trace = vec![tlx_runtime::TraceStep { state: init, action: None }];
+    for (i, st) in steps.iter().enumerate().skip(1) {
+        let want = st.action.ok_or_else(|| format!("trace step {}: an initial state after step 1", i + 1))?;
+        let prev = &trace.last().expect("step 1 is in the trace").state;
+        let mut next = None;
+        m.successors(prev, &mut |t, a| {
+            if a == want && t.words() == &st.words[..] {
+                next = Some(t);
+                return false;
+            }
+            true
+        })
+        .map_err(|e| format!("trace step {}: evaluating the successors of step {i}: {}", i + 1, e.message))?;
+        let Some(t) = next else {
+            return Err(format!("trace step {}: no successor of step {i} by action {want} has these words", i + 1));
+        };
+        trace.push(tlx_runtime::TraceStep { state: t, action: Some(want) });
+    }
+    Ok((m, trace))
+}
+
+/// `TLX_GPU_EXPORT`: the compiled-tier files of a checkpoint of `m` (the
+/// string table, the shapes, the `Dyn` interner, the value store), each in
+/// a file of its name, for `replay_gpu_trace`.
+fn gpu_export_layout(dir: &std::path::Path, m: &EncModel) {
+    let _ = std::fs::create_dir_all(dir);
+    match tlx_runtime::Checkpointed::files(m) {
+        Ok(files) => {
+            for (name, bytes) in files {
+                let _ = std::fs::write(dir.join(format!("layout.{name}")), bytes);
+            }
+        }
+        Err(e) => log(format_args!("TLX_GPU_EXPORT: layout files not written: {e}")),
+    }
 }
 
 /// The speculation of a checkpoint, and its attempt (`file`: the

@@ -1,0 +1,107 @@
+//! `-gpu-trace FILE DIR`: a counterexample in the GPU explorer's trace format
+//! (written here by a compiled tlx run through `TLX_GPU_TRACE_OUT`, as the
+//! GPU explorer writes it with `--trace`) is replayed on the exported layout
+//! (`TLX_GPU_EXPORT`) and reported as tlx reports the violation; a step that
+//! the model does not produce, or a wrong invariant, is refused.
+
+use std::time::Duration;
+
+const SPEC: &str = r#"---- MODULE G ----
+EXTENDS Naturals
+CONSTANT P
+VARIABLES phase, owner
+Init == phase = [p \in P |-> "idle"] /\ owner = "none"
+Take(p) == phase[p] = "idle" /\ owner = "none" /\ phase' = [phase EXCEPT ![p] = "held"] /\ owner' = p
+Drop(p) == phase[p] = "held" /\ phase' = [phase EXCEPT ![p] = "gone"] /\ UNCHANGED owner
+Next == \E p \in P : Take(p) \/ Drop(p)
+NoOwnerGone == owner = "none" \/ phase[owner] # "gone"
+====
+"#;
+
+const CFG: &str = "\
+CONSTANTS
+    P = {a, b}
+INIT Init
+NEXT Next
+INVARIANT NoOwnerGone
+CHECK_DEADLOCK FALSE
+";
+
+fn run_tlx(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> tlx_testkit::cli::Run {
+    let mut cmd = tlx_testkit::tlx_default!();
+    cmd.args(args).dir(dir).envs(env.iter().copied());
+    cmd.timeout(Duration::from_secs(90)).run()
+}
+
+/// The behavior part of a report: from "The behavior up to this point is:"
+/// to the statistics line.
+fn behavior(text: &str) -> String {
+    text.lines()
+        .skip_while(|l| !l.contains("The behavior up to this point is:"))
+        .take_while(|l| !l.contains("states generated"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A compiled run that exports its layout and writes its counterexample in
+/// the GPU format; returns its report.
+fn search(dir: &std::path::Path) -> tlx_testkit::cli::Run {
+    std::fs::write(dir.join("G.tla"), SPEC).unwrap();
+    std::fs::write(dir.join("G.cfg"), CFG).unwrap();
+    let export = dir.join("export");
+    let trace = dir.join("g.trace");
+    run_tlx(
+        dir,
+        &["check", "G.tla", "-tlc", "-workers", "1", "-compile"],
+        &[("TLX_GPU_EXPORT", export.to_str().unwrap()), ("TLX_GPU_TRACE_OUT", trace.to_str().unwrap())],
+    )
+}
+
+#[test]
+fn replayed_trace_is_reported_as_the_search_reports_it() {
+    let dir = tlx_testkit::TempDir::new("gpu-trace");
+    let s = search(&dir);
+    assert_eq!(s.code, 12, "{}", s.text());
+    assert!(s.stdout.contains("Invariant NoOwnerGone is violated"), "{}", s.text());
+    let written = std::fs::read_to_string(dir.join("g.trace")).unwrap();
+    assert!(written.starts_with("# tlx-gpu trace v1: words "), "{written}");
+    assert_eq!(written.lines().count(), 4, "header and 3 states: {written}");
+
+    let r = run_tlx(&dir, &["check", "G.tla", "-compile", "-gpu-trace", "g.trace", "export"], &[]);
+    assert_eq!(r.code, 12, "{}", r.text());
+    assert!(r.stdout.contains("Error: Invariant NoOwnerGone is violated."), "{}", r.text());
+    let (want, got) = (behavior(&s.stdout), behavior(&r.stdout));
+    assert!(want.contains("State 3: <Drop("), "{want}");
+    assert_eq!(got, want, "replayed trace differs from the search's");
+}
+
+#[test]
+fn a_step_the_model_does_not_produce_is_refused() {
+    let dir = tlx_testkit::TempDir::new("gpu-trace-bad-step");
+    search(&dir);
+    let written = std::fs::read_to_string(dir.join("g.trace")).unwrap();
+    // Flip the last word of the last state: no successor has these words.
+    let mut lines: Vec<String> = written.lines().map(str::to_string).collect();
+    let last = lines.last_mut().unwrap();
+    let mut fields: Vec<String> = last.split(' ').map(str::to_string).collect();
+    let w = u64::from_str_radix(fields.last().unwrap(), 16).unwrap();
+    *fields.last_mut().unwrap() = format!("{:016x}", w ^ 1);
+    *last = fields.join(" ");
+    std::fs::write(dir.join("bad.trace"), lines.join("\n") + "\n").unwrap();
+
+    let r = run_tlx(&dir, &["check", "G.tla", "-compile", "-gpu-trace", "bad.trace", "export"], &[]);
+    assert_eq!(r.code, 255, "{}", r.text());
+    assert!(r.text().contains("trace step 3: no successor of step 2 by action"), "{}", r.text());
+    assert!(!r.stdout.contains("The behavior up to this point is:"), "{}", r.text());
+}
+
+#[test]
+fn a_wrong_invariant_is_refused() {
+    let dir = tlx_testkit::TempDir::new("gpu-trace-bad-inv");
+    search(&dir);
+    let written = std::fs::read_to_string(dir.join("g.trace")).unwrap();
+    std::fs::write(dir.join("noinv.trace"), written.replace("invariant NoOwnerGone", "invariant Missing")).unwrap();
+    let r = run_tlx(&dir, &["check", "G.tla", "-compile", "-gpu-trace", "noinv.trace", "export"], &[]);
+    assert_eq!(r.code, 255, "{}", r.text());
+    assert!(r.text().contains("the spec has no invariant \"Missing\""), "{}", r.text());
+}

@@ -162,7 +162,8 @@ pub static KNOBS: &[Knob] = &[
     flag("TLX_NO_NATIVE", D, COMPILE, "-compile: run lowered IR only, no generated C"),
     flag("TLX_NATIVE_SYNC", D, COMPILE, "-compile: build the native code before exploring"),
     flag_on("TLX_ORBIT_C", D, COMPILE, "-compile with SYMMETRY: canonicalize with C generated from the orbit table (its own shared library, checked against the table on the first states); 0 = the table interpreter"),
-    text("TLX_GPU_EXPORT", D, COMPILE, "", "write the state width and the SYMMETRY orbit table (orbit.bin) to this directory, for an external GPU explorer").meta("DIR").blank_unset(),
+    text("TLX_GPU_EXPORT", D, COMPILE, "", "write the state width, the SYMMETRY orbit table (orbit.bin) and the layout files (layout.*) to this directory, for an external GPU explorer and -gpu-trace").meta("DIR").blank_unset(),
+    text("TLX_GPU_TRACE_OUT", D, "tlx-cli/src/check.rs", "", "-compile: write the counterexample of an invariant violation in the GPU explorer's trace format (for tests of -gpu-trace)").meta("FILE").blank_unset(),
     Knob::new("TLX_JIT", Kind::Choice { values: &["tier", "1", "only", "0", "off"], fold: false }, D, COMPILE, "-compile: native code tiers: tier (default: the Cranelift JIT, replaced by the C -O2 library built in the background), 1 (JIT only), 0 (C only)")
         .meta("MODE")
         .what("tier, 1, only or 0")

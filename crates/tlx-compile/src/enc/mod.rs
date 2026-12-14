@@ -35,7 +35,7 @@ mod native;
 pub(crate) mod region_eq;
 mod speculate;
 
-pub use driver::{check, check_from, simulate, Checked};
+pub use driver::{check, check_from, replay_gpu_trace, simulate, Checked, GpuStep};
 pub use model::{EState, EncModel};
 pub use native::native_unavailable;
 pub use speculate::{hints, materialize_candidates, prerun_shapes, Prerun, PrerunBudget};

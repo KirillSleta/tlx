@@ -114,6 +114,10 @@ pub(crate) struct Args {
     pub(crate) checkpoint: Option<u64>,
     /// `-recover DIR`: continue the run checkpointed in metadir `DIR`.
     pub(crate) recover: Option<PathBuf>,
+    /// `-gpu-trace FILE DIR`: instead of a search, replay and report the
+    /// counterexample an external GPU explorer wrote to FILE, on the layout
+    /// exported to DIR (`TLX_GPU_EXPORT`).
+    pub(crate) gpu_trace: Option<(PathBuf, PathBuf)>,
     /// The checkpoints of the run, if taken (see `checkpointer`).
     pub(crate) checkpointer: Option<Arc<tlx_runtime::Checkpointer>>,
 }
@@ -335,6 +339,7 @@ pub(crate) fn parse_args() -> Args {
         spill: Default::default(),
         checkpoint: None,
         recover: None,
+        gpu_trace: None,
         checkpointer: None,
     };
     let mut spec = None;
@@ -399,6 +404,11 @@ pub(crate) fn parse_args() -> Args {
             // As TLC: minutes (a nonnegative integer; 0: no checkpoints).
             "-checkpoint" => a.checkpoint = Some(opt_value(&x, it.next(), |v| v.parse().ok())),
             "-recover" => a.recover = Some(opt_value(&x, it.next(), |v| Some(PathBuf::from(v)))),
+            "-gpu-trace" => {
+                let file = opt_value(&x, it.next(), |v| Some(PathBuf::from(v)));
+                let dir = opt_value(&x, it.next(), |v| Some(PathBuf::from(v)));
+                a.gpu_trace = Some((file, dir));
+            }
             "-simulate" | "-generate" => {
                 a.generate |= x == "-generate";
                 a.simulate = Some(u64::MAX);

@@ -42,6 +42,7 @@ mod escape;
 mod exists_elision;
 mod fpset_full;
 mod fuzztla_regressions;
+mod gpu_trace;
 mod history_projection;
 mod java_only;
 mod keyed_fd_choose_sym;
@@ -120,6 +121,7 @@ fn all_test_files_registered() {
         "exists_elision",
         "fpset_full",
         "fuzztla_regressions",
+        "gpu_trace",
         "history_projection",
         "integration",
         "java_only",
