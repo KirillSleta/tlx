@@ -31,6 +31,30 @@ use tlx_value::Value;
 
 mod checks;
 mod codec;
+/// `TLX_GPU_EXPORT=<dir>`: the symmetry orbit table of a pure word-group
+/// `SmallOrbitTable` as a flat little-endian file (`orbit.bin`) and the state
+/// width (`meta.txt`), for an external GPU explorer that links the generated
+/// `model.c`. The table is the one `tlxc_small_orbit_fp` reads, without the
+/// `ORBIT_MAX_WORDS` limit of the C ABI.
+fn gpu_export(dir: &std::path::Path, words: usize, fp: &Fingerprint) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut meta = format!("words {words}\n");
+    match fp {
+        Fingerprint::Words => meta.push_str("fp words\n"),
+        Fingerprint::Symmetry { engine, .. } => match engine.small_table().map(|t| (t, t.export_tokens())) {
+            Some((t, Some(tok))) => {
+                let b: Vec<u8> = tok.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join("orbit.bin"), b);
+                meta.push_str(&format!("fp orbit {}\n", t.describe()));
+            }
+            Some((t, None)) => meta.push_str(&format!("fp unsupported {}\n", t.describe())),
+            None => meta.push_str("fp unsupported no-small-table\n"),
+        },
+        _ => meta.push_str("fp unsupported\n"),
+    }
+    let _ = std::fs::write(dir.join("meta.txt"), meta);
+}
+
 #[cfg(test)]
 mod escape_tests;
 mod exec;
@@ -527,7 +551,7 @@ impl EncModel {
         } else {
             Box::new([])
         };
-        if let Ok(dir) = std::env::var("TLX_GPU_EXPORT") {
+        if let Some(dir) = tlx_base::knobs::Env::process().string("TLX_GPU_EXPORT") {
             gpu_export(std::path::Path::new(&dir), layout.words, &fp);
         }
         let can_dedup = !settings.paranoid
@@ -1087,28 +1111,4 @@ mod census_tests {
             assert!(row.contains("\"ir\":1"), "{name}: {row}");
         }
     }
-}
-
-/// `TLX_GPU_EXPORT=<dir>`: the symmetry orbit table of a pure word-group
-/// `SmallOrbitTable` as a flat little-endian file (`orbit.bin`) and the state
-/// width (`meta.txt`), for an external GPU explorer that links the generated
-/// `model.c`. The table is the one `tlxc_small_orbit_fp` reads, without the
-/// `ORBIT_MAX_WORDS` limit of the C ABI.
-fn gpu_export(dir: &std::path::Path, words: usize, fp: &Fingerprint) {
-    let _ = std::fs::create_dir_all(dir);
-    let mut meta = format!("words {words}\n");
-    match fp {
-        Fingerprint::Words => meta.push_str("fp words\n"),
-        Fingerprint::Symmetry { engine, .. } => match engine.small_table().map(|t| (t, t.export_tokens())) {
-            Some((t, Some(tok))) => {
-                let b: Vec<u8> = tok.iter().flat_map(|w| w.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join("orbit.bin"), b);
-                meta.push_str(&format!("fp orbit {}\n", t.describe()));
-            }
-            Some((t, None)) => meta.push_str(&format!("fp unsupported {}\n", t.describe())),
-            None => meta.push_str("fp unsupported no-small-table\n"),
-        },
-        _ => meta.push_str("fp unsupported\n"),
-    }
-    let _ = std::fs::write(dir.join("meta.txt"), meta);
 }

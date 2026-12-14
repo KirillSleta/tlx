@@ -4,7 +4,8 @@
 
 use std::cmp::Ordering;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use tlx_base::partition::for_each_non_identity_factor_img;
 use tlx_layout::pack::FieldGroup;
@@ -15,6 +16,7 @@ use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
 use super::FACTOR_SCRATCH;
 
+mod cgen;
 #[cfg(test)]
 mod tests;
 
@@ -41,7 +43,26 @@ pub(in crate::enc::model) struct SmallOrbitTable {
     /// Flat group-major `[group * num_perms + perm]` word permutation table.
     word_perms: Box<[WordPerm]>,
     plan_groups: Box<[(usize, usize, Box<[PermPlan]>)]>,
+    /// The same canonicalizer generated as C (`cgen`), built on first use;
+    /// `None` inside when it cannot be generated, built or did not agree.
+    native: OnceLock<Option<NativeOrbit>>,
 }
+
+/// A generated C canonicalizer, trusted after agreeing with the table on
+/// `NATIVE_CHECK` states.
+struct NativeOrbit {
+    lib: tlx_native::OrbitLib,
+    checked: AtomicU32,
+}
+
+/// States compared between the generated C and the table interpreter
+/// before the C result is used alone.
+const NATIVE_CHECK: u32 = 4096;
+
+/// States narrower than this keep the interpreter: the generated library
+/// costs a C build, and below it the C ABI's own inline canonicalizer
+/// (`tlxc_small_orbit_fp`) already serves pure word-group tables.
+const NATIVE_MIN_WORDS: usize = 9;
 
 impl SmallOrbitTable {
     /// Compile a [`SmallOrbitTable`] for a factorized group `S_{n_1} x ... x S_{n_k}`.
@@ -190,6 +211,7 @@ impl SmallOrbitTable {
             word_offsets,
             word_perms: word_perms.into(),
             plan_groups: p_specs.into_iter().map(|(o, w, _, v)| (o, w, v.into())).collect(),
+            native: OnceLock::new(),
         })?;
         (table.retained_bytes() <= SMALL_ORBIT_MAX_BYTES).then_some(table)
     }
@@ -215,6 +237,9 @@ impl SmallOrbitTable {
     /// plan group with its `num_perms` plans in `export_plan` bytecode.
     /// `None` if a plan kind has no bytecode (sorted, maps, handles).
     pub(in crate::enc::model) fn export_tokens(&self) -> Option<Vec<u64>> {
+        // Each record is written field by field in the `#[repr(C)]` layout of
+        // its `tlx_abi.h` struct (padding zeroed), so the reader can map the
+        // bytes onto those structs.
         fn bytes_to_tokens(out: &mut Vec<u64>, b: &[u8]) {
             out.push(b.len() as u64);
             for c in b.chunks(8) {
@@ -223,17 +248,47 @@ impl SmallOrbitTable {
                 out.push(u64::from_le_bytes(w));
             }
         }
-        fn raw<T>(s: &[T]) -> &[u8] {
-            unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
+        let mut b = Vec::new();
+        for wp in self.word_perms.iter() {
+            b.extend_from_slice(&wp.fixed_mask.to_le_bytes());
+            b.extend_from_slice(&wp.shifts_off.to_le_bytes());
+            b.extend_from_slice(&wp.lut8s_off.to_le_bytes());
+            b.extend_from_slice(&wp.wide_off.to_le_bytes());
+            b.extend_from_slice(&[wp.shifts_len, wp.lut8s_len, wp.wide_len, 0]);
         }
         let mut t = vec![self.num_perms as u64, self.layout_words as u64, self.word_offsets.len() as u64, self.plan_groups.len() as u64];
         t.extend(self.word_offsets.iter().map(|&o| o as u64));
-        bytes_to_tokens(&mut t, raw(&self.word_perms));
-        bytes_to_tokens(&mut t, raw(self.pool.shifts()));
-        bytes_to_tokens(&mut t, raw(self.pool.lut8s()));
-        bytes_to_tokens(&mut t, raw(self.pool.lut8_data()));
-        bytes_to_tokens(&mut t, raw(self.pool.wide_ops()));
-        bytes_to_tokens(&mut t, raw(self.pool.wide_data()));
+        bytes_to_tokens(&mut t, &b);
+        b.clear();
+        for op in self.pool.shifts() {
+            b.extend_from_slice(&op.src_mask.to_le_bytes());
+            b.extend_from_slice(&[op.shift as u8, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        bytes_to_tokens(&mut t, &b);
+        b.clear();
+        for op in self.pool.lut8s() {
+            b.extend_from_slice(&op.lut_idx.to_le_bytes());
+            b.extend_from_slice(&[op.src_shift, op.mask, op.dst_shift, 0]);
+        }
+        bytes_to_tokens(&mut t, &b);
+        b.clear();
+        for lut in self.pool.lut8_data() {
+            b.extend_from_slice(lut);
+        }
+        bytes_to_tokens(&mut t, &b);
+        b.clear();
+        for op in self.pool.wide_ops() {
+            b.extend_from_slice(&op.mask.to_le_bytes());
+            b.extend_from_slice(&op.data_offset.to_le_bytes());
+            b.extend_from_slice(&op.data_len.to_le_bytes());
+            b.extend_from_slice(&[op.src_shift, op.dst_shift, 0, 0, 0, 0, 0, 0]);
+        }
+        bytes_to_tokens(&mut t, &b);
+        b.clear();
+        for w in self.pool.wide_data() {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes_to_tokens(&mut t, &b);
         for (off, w, perms) in self.plan_groups.iter() {
             t.push(*off as u64);
             t.push(*w as u64);
@@ -274,6 +329,9 @@ impl SmallOrbitTable {
     #[inline]
     pub(in crate::enc::model) fn orbit_fp(&self, words: &[u64]) -> u64 {
         let w = words.len();
+        if let Some(n) = self.native_orbit() {
+            return self.native_orbit_fp(n, words);
+        }
         if w <= INLINE_WORDS {
             let (mut best, mut cand) = ([0u64; INLINE_WORDS], [0u64; INLINE_WORDS]);
             self.canonicalize(words, &mut best[..w], &mut cand[..w]);
@@ -285,6 +343,50 @@ impl SmallOrbitTable {
             self.canonicalize(words, &mut best, &mut cand);
             let fp = fp_words(&best);
             scratch.recycle_words(cand);
+            scratch.recycle_words(best);
+            fp
+        })
+    }
+
+    /// The generated C canonicalizer, built on the first call (`TLX_ORBIT_C`,
+    /// default on); `None` when it is off, cannot be generated or built, or
+    /// disagreed with the table.
+    #[inline]
+    fn native_orbit(&self) -> Option<&NativeOrbit> {
+        self.native
+            .get_or_init(|| {
+                if self.layout_words < NATIVE_MIN_WORDS || !tlx_base::knobs::Env::process().flag("TLX_ORBIT_C") {
+                    return None;
+                }
+                let src = cgen::c_source(self)?;
+                match tlx_native::OrbitLib::build(&src, self.layout_words) {
+                    Ok(lib) => Some(NativeOrbit { lib, checked: AtomicU32::new(0) }),
+                    Err(e) => {
+                        eprintln!("compile: SYMMETRY canonicalizer in C not built ({e}); interpreting the orbit table");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    fn native_orbit_fp(&self, n: &NativeOrbit, words: &[u64]) -> u64 {
+        let w = words.len();
+        FACTOR_SCRATCH.with(|s| {
+            let mut scratch = s.borrow_mut();
+            let mut best = scratch.take_words(w);
+            n.lib.canonicalize(words, &mut best);
+            if n.checked.load(AtomicOrdering::Relaxed) < NATIVE_CHECK {
+                n.checked.fetch_add(1, AtomicOrdering::Relaxed);
+                let (mut want, mut cand) = (scratch.take_words(w), scratch.take_words(w));
+                self.canonicalize(words, &mut want, &mut cand);
+                // A disagreement is a defect of the generator: stop on it
+                // rather than explore with fingerprints of an unknown quotient.
+                assert_eq!(best, want, "generated SYMMETRY canonicalizer disagrees with the orbit table on {words:x?}");
+                scratch.recycle_words(cand);
+                scratch.recycle_words(want);
+            }
+            let fp = fp_words(&best);
             scratch.recycle_words(best);
             fp
         })

@@ -161,6 +161,8 @@ pub static KNOBS: &[Knob] = &[
     flag("TLX_PARANOID", D, COMPILE, "verify every reported safety/liveness counterexample witness from first principles (both -interp and -compile), and under -compile cross-check every compiled result against the interpreter, failing at the first difference (implies TLX_NATIVE_SYNC)"),
     flag("TLX_NO_NATIVE", D, COMPILE, "-compile: run lowered IR only, no generated C"),
     flag("TLX_NATIVE_SYNC", D, COMPILE, "-compile: build the native code before exploring"),
+    flag_on("TLX_ORBIT_C", D, COMPILE, "-compile with SYMMETRY: canonicalize with C generated from the orbit table (its own shared library, checked against the table on the first states); 0 = the table interpreter"),
+    text("TLX_GPU_EXPORT", D, COMPILE, "", "write the state width and the SYMMETRY orbit table (orbit.bin) to this directory, for an external GPU explorer").meta("DIR").blank_unset(),
     Knob::new("TLX_JIT", Kind::Choice { values: &["tier", "1", "only", "0", "off"], fold: false }, D, COMPILE, "-compile: native code tiers: tier (default: the Cranelift JIT, replaced by the C -O2 library built in the background), 1 (JIT only), 0 (C only)")
         .meta("MODE")
         .what("tier, 1, only or 0")
