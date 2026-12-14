@@ -260,6 +260,9 @@ impl<'a> CGen<'a> {
             let what = || format!("action {}", action_names.get(i).map_or("?", |s| s.as_str()));
             let _ = self.define(&mut funcs, &sig, body, &act_prologue, "  return emitted_ ? ACT_OK_EMITTED : TLX_OK;\n", what);
         }
+        if tlx_base::knobs::Env::process().flag("TLX_GPU_ENABLED_FNS") {
+            self.enabled_fns(&mut funcs, actions, action_names);
+        }
 
         let n_user_invs = inv_names.len().min(invariants.len());
         let mut inv_bodies: Vec<(R<String>, usize)> = Vec::with_capacity(invariants.len());
@@ -354,6 +357,12 @@ impl<'a> CGen<'a> {
         src.push_str("int tlx_init(const tlx_host *h, tlx_ctx *cx) { return init_fn(h, cx); }\n");
         emit_next(&mut src, actions.len());
         emit_next_all(&mut src, actions.len());
+        if tlx_base::knobs::Env::process().flag("TLX_GPU_ENABLED_FNS") {
+            // For TLX_PARANOID's check of en_i against act_i (tlx_native::NativeLib::enabled).
+            dispatch(&mut src, "int tlx_enabled(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a)", "a", actions.len(), |i| {
+                format!("en_{i}(h, cx, s)")
+            });
+        }
         dispatch(
             &mut src,
             "int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i)",
@@ -550,6 +559,42 @@ impl<'a> CGen<'a> {
     }
 
     /// Body of an action / Init function (emits into `s1`).
+    /// `TLX_GPU_ENABLED_FNS`: for each action `i`, `int en_i(h, cx, s0)`:
+    /// 1 if the action has a successor of `s0`, 0 if not, an error code as
+    /// `act_i`. The body is the action's, generated as `ENABLED` generates
+    /// it (`EmitTarget::Flag`): the first successor ends the function and no
+    /// state is emitted. For an external explorer that runs the actions
+    /// only on the (state, action) pairs that are enabled; tlx itself does
+    /// not call it. An action that is not native gets `TLX_UNSUPPORTED`.
+    fn enabled_fns(&mut self, funcs: &mut String, actions: &[Option<ActionFn>], action_names: &[String]) {
+        let words = self.ty.layout.words.max(1);
+        for (i, a) in actions.iter().enumerate() {
+            self.action_id = Some(i as u32);
+            let (flag, label) = ("en_".to_string(), "en_done_".to_string());
+            let body = a.as_ref().ok_or(Unsupported("not lowered".into())).and_then(|f| {
+                let start = self.begin_fn(&f.name, &f.temps, RegionCtx::Action, false);
+                let saved = self.emit_target.replace(EmitTarget::Flag { flag: flag.clone(), label: label.clone() });
+                let mut body = String::new();
+                let r = self.charge_stack_words(words).and_then(|()| self.stmt(&f.body, 1, &mut body));
+                self.emit_target = saved;
+                self.end_fn(start, r.is_ok());
+                r?;
+                // Host regions take the next state; an enabledness function
+                // runs on a device without one.
+                if self.regions.len() > start {
+                    return no("calls the host");
+                }
+                Ok(format!("{}{}", self.bufs, body))
+            });
+            let sig = format!("static int en_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
+            let prologue = format!("  int64_t {flag} = 0;\n  uint64_t s1[{words}]; memset(s1, 0, sizeof s1);\n");
+            let epilogue = format!("{label}:\n  return (int){flag};\n");
+            let what = || format!("enabledness of action {}", action_names.get(i).map_or("?", |s| s.as_str()));
+            let _ = self.define(funcs, &sig, body, &prologue, &epilogue, what);
+        }
+        self.action_id = None;
+    }
+
     fn action(&mut self, f: &ActionFn, ctx: RegionCtx) -> R<String> {
         let init = matches!(ctx, RegionCtx::Init);
         let mixing = self.mixed.as_ref().is_some_and(|m| if init { m.oracle.mixes_action(f) } else { m.oracle.mixes_next(f) });

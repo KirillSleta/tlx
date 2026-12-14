@@ -105,3 +105,34 @@ fn a_wrong_invariant_is_refused() {
     assert_eq!(r.code, 255, "{}", r.text());
     assert!(r.text().contains("the spec has no invariant \"Missing\""), "{}", r.text());
 }
+
+/// `TLX_GPU_ENABLED_FNS`: the generated enabledness function of every action
+/// agrees with the action on every state of the search (`TLX_PARANOID`
+/// checks `en_i` against what `act_i` emitted), including actions with
+/// several successors and actions that are disabled.
+#[test]
+fn enabledness_functions_agree_with_the_actions() {
+    let dir = tlx_testkit::TempDir::new("gpu-enabled-fns");
+    std::fs::write(dir.join("G.tla"), SPEC).unwrap();
+    std::fs::write(dir.join("G.cfg"), CFG).unwrap();
+    let cache = dir.join("cache");
+    let r = run_tlx(
+        &dir,
+        &["check", "G.tla", "-tlc", "-workers", "1", "-compile"],
+        &[("TLX_GPU_ENABLED_FNS", "1"), ("TLX_PARANOID", "1"), ("TLX_NATIVE_SYNC", "1"), ("TLX_CACHE", cache.to_str().unwrap())],
+    );
+    assert_eq!(r.code, 12, "{}", r.text());
+    assert!(!r.text().contains("enabledness of action"), "{}", r.text());
+    // The functions exist (the check above is not vacuous).
+    let model = std::fs::read_dir(&cache)
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("model.c")).ok())
+        .find(|src| src.contains("tlx_info"))
+        .expect("a generated model.c in the cache");
+    assert!(model.contains("int tlx_enabled("), "no tlx_enabled in model.c");
+    // One per action of the generated code (tlx splits Next by the values
+    // of `\E p \in P`: Take and Drop for each of a, b).
+    let actions = model.matches("int act_").count();
+    assert!(actions >= 2, "{actions} actions");
+    assert_eq!(model.matches("static int en_").count(), actions, "one enabledness function per action");
+}

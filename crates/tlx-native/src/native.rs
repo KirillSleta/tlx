@@ -255,6 +255,8 @@ pub struct NativeLib {
     aprop: Option<APropFn>,
     next_all: Option<NextAllFn>,
     inv_all: Option<InvAllFn>,
+    /// `tlx_enabled` (`TLX_GPU_ENABLED_FNS`): 1 if action `a` has a successor.
+    enabled: Option<NextFn>,
     /// Total `host->emit` fallback callback invocations observed across calls
     /// to this library (updated only when a call actually entered `emit_cb`).
     emit_cb_calls: AtomicU64,
@@ -482,6 +484,7 @@ impl NativeLib {
             let aprop: Option<APropFn> = lib.get::<APropFn>(b"tlx_action_property").ok().map(|f| *f);
             let next_all: Option<NextAllFn> = lib.get::<NextAllFn>(b"tlx_next_all").ok().map(|f| *f);
             let inv_all: Option<InvAllFn> = lib.get::<InvAllFn>(b"tlx_inv_all").ok().map(|f| *f);
+            let enabled: Option<NextFn> = lib.get::<NextFn>(b"tlx_enabled").ok().map(|f| *f);
             Ok(NativeLib {
                 words: info.words as usize,
                 action_names: strings(info.action_names, info.n_actions),
@@ -496,6 +499,7 @@ impl NativeLib {
                 aprop,
                 next_all,
                 inv_all,
+                enabled,
                 emit_cb_calls: AtomicU64::new(0),
                 _lib: Box::new(lib),
             })
@@ -530,6 +534,7 @@ impl NativeLib {
             aprop: e.aprop,
             next_all: e.next_all,
             inv_all: e.inv_all,
+            enabled: None,
             emit_cb_calls: AtomicU64::new(0),
         }
     }
@@ -1067,6 +1072,17 @@ impl NativeLib {
             }
         }
         Ok(())
+    }
+
+    /// `tlx_enabled` on `s` and action `a` (`TLX_GPU_ENABLED_FNS`): `None`
+    /// if the library has no enabledness functions, else 1 (enabled), 0, or
+    /// a negative error / unsupported code.
+    pub fn enabled_raw(&self, s: &[u64], a: u32) -> Option<c_int> {
+        let f = self.enabled?;
+        check_len(s, self.words);
+        // SAFETY: as above; s has `words` elements. The function emits
+        // nothing (its emit points set a flag).
+        Some(unsafe { self.call(EmitSink::Discard, |h, cx| f(h, cx, s.as_ptr(), a)) }.rc)
     }
 
     /// The index of the first violated invariant of `s` (checked in order).

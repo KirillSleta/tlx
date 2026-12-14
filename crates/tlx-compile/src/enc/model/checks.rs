@@ -27,6 +27,26 @@ impl EncModel {
         self.cross_check_range(s, i, compiled, 0..compiled.len())
     }
 
+    /// Paranoid with `TLX_GPU_ENABLED_FNS`: the enabledness function of
+    /// action `i` (`en_i`, for an external explorer) agrees with the action
+    /// on `s`: 1 exactly when the action emitted `emitted` > 0 successors.
+    /// A library without enabledness functions, or a native one that is
+    /// not (`TLX_UNSUPPORTED`), is not checked.
+    pub(super) fn cross_check_enabled(&self, s: &EState, i: usize, emitted: usize) {
+        let Some(lib) = self.native.as_ref().and_then(|n| n.lib()) else { return };
+        let Some(rc) = lib.enabled_raw(s.words(), i as u32) else { return };
+        if rc < 0 {
+            return;
+        }
+        if (rc == 1) != (emitted > 0) {
+            mismatch(format_args!(
+                "en_{i} (enabledness of action {}) is {rc} but the action emitted {emitted} successor(s) on state\n{}",
+                self.base.action_names()[i],
+                self.base.render(&self.decode_current(s))
+            ));
+        }
+    }
+
     /// Paranoid: compare `compiled[range]` against the interpreter's successors
     /// of `s` by action `i`.
     pub(super) fn cross_check_range(&self, s: &EState, i: usize, compiled: &StateBatch, range: Range<usize>) -> Result<(), ModelError> {
@@ -86,6 +106,7 @@ impl EncModel {
                 prev_end..prev_end
             };
             let emitted = !range.is_empty();
+            self.cross_check_enabled(s, a, range.len());
             self.cross_check_range(s, a, compiled, range)?;
             if a < prio && emitted {
                 if run_idx != runs.len() {

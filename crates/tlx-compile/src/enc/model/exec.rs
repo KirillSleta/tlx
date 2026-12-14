@@ -561,6 +561,7 @@ impl EncModel {
                 if let Err(e) = self.cross_check(s, i, &buf) {
                     return (Err(e), path);
                 }
+                self.cross_check_enabled(s, i, buf.len());
             }
             if !pending_lines.is_empty() {
                 self.base.ip.release_output(pending_lines);
