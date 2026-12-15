@@ -349,8 +349,9 @@ impl SmallOrbitTable {
     }
 
     /// The generated C canonicalizer, built on the first call (`TLX_ORBIT_C`,
-    /// default on); `None` when it is off, cannot be generated or built, or
-    /// disagreed with the table.
+    /// default off: its code, and its compile time, grow with the group);
+    /// `None` when it is off, cannot be generated or built, or disagreed with
+    /// the table.
     #[inline]
     fn native_orbit(&self) -> Option<&NativeOrbit> {
         self.native

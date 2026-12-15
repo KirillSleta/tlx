@@ -161,7 +161,7 @@ pub static KNOBS: &[Knob] = &[
     flag("TLX_PARANOID", D, COMPILE, "verify every reported safety/liveness counterexample witness from first principles (both -interp and -compile), and under -compile cross-check every compiled result against the interpreter, failing at the first difference (implies TLX_NATIVE_SYNC)"),
     flag("TLX_NO_NATIVE", D, COMPILE, "-compile: run lowered IR only, no generated C"),
     flag("TLX_NATIVE_SYNC", D, COMPILE, "-compile: build the native code before exploring"),
-    flag_on("TLX_ORBIT_C", D, COMPILE, "-compile with SYMMETRY: canonicalize with C generated from the orbit table (its own shared library, checked against the table on the first states); 0 = the table interpreter"),
+    flag("TLX_ORBIT_C", D, COMPILE, "-compile with SYMMETRY, states of 9+ words: canonicalize with C generated from the orbit table (its own shared library, checked against the table on the first states). Off by default: the code grows with the group, so a large group compiles for minutes; worth it on long searches"),
     text("TLX_GPU_EXPORT", D, COMPILE, "", "write the state width, the SYMMETRY orbit table (orbit.bin) and the layout files (layout.*) to this directory, for an external GPU explorer and -gpu-trace").meta("DIR").blank_unset(),
     flag("TLX_GPU_ENABLED_FNS", D, "tlx-compile/src/cgen/mod.rs", "-compile: also generate en_<i>(s): 1 if action i has a successor of s (as ENABLED generates the action), for an external GPU explorer; tlx does not call it"),
     text("TLX_GPU_TRACE_OUT", D, "tlx-cli/src/check.rs", "", "-compile: write the counterexample of an invariant violation in the GPU explorer's trace format (for tests of -gpu-trace)").meta("FILE").blank_unset(),
