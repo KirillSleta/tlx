@@ -451,13 +451,18 @@ fn warn_ignored_flags(a: &Args) {
     }
 }
 
-/// `TLX_GPU_TRACE_OUT=FILE`: the counterexample of an invariant violation of
-/// this compiled search in the format of the GPU explorer's `--trace`, for
-/// tests of `-gpu-trace` without a GPU. Nothing is written for other outcomes.
+/// `TLX_GPU_TRACE_OUT=FILE`: the counterexample of an invariant violation or
+/// a deadlock of this compiled search in the format of the GPU explorer's
+/// `--trace`, for tests of `-gpu-trace` without a GPU. Nothing is written for
+/// other outcomes.
 fn write_gpu_trace(m: &tlx_compile::enc::EncModel, r: &Report<tlx_compile::enc::EState>, path: &std::path::Path) {
-    let Outcome::InvariantViolated(name) = &r.outcome else { return };
+    let what = match &r.outcome {
+        Outcome::InvariantViolated(name) => format!("invariant {name}"),
+        Outcome::Deadlock => "deadlock".to_string(),
+        _ => return,
+    };
     let names = m.action_names();
-    let mut text = format!("# tlx-gpu trace v1: words {}, invariant {name}\n", m.layout.words);
+    let mut text = format!("# tlx-gpu trace v1: words {}, {what}\n", m.layout.words);
     for (i, step) in r.trace.iter().enumerate() {
         match step.action {
             None => text += &format!("{} init -", i + 1),
@@ -476,9 +481,10 @@ fn write_gpu_trace(m: &tlx_compile::enc::EncModel, r: &Report<tlx_compile::enc::
 /// `-gpu-trace FILE DIR`: the counterexample of the GPU explorer (FILE, see
 /// `explore.cu --trace`), replayed by `tlx_compile::enc::replay_gpu_trace` on
 /// the layout exported to DIR, and reported as a search that found it.
-/// FILE: a header line `# tlx-gpu trace v1: words W, invariant NAME`, then
-/// one line per state, `<depth> init - <words>` or `<depth> <action index>
-/// <action name> <words>` (words in hex).
+/// FILE: a header line `# tlx-gpu trace v1: words W, invariant NAME` (or
+/// `…, deadlock`: the last state has no successor), then one line per state,
+/// `<depth> init - <words>` or `<depth> <action index> <action name> <words>`
+/// (words in hex).
 fn gpu_trace(base: Arc<InterpModel>, file: &std::path::Path, dir: &std::path::Path, run: &Run) -> ExitCode {
     let fail = |e: String| {
         out::error(code::GENERAL, &format!("-gpu-trace {}: {e}", file.display()));
@@ -489,10 +495,16 @@ fn gpu_trace(base: Arc<InterpModel>, file: &std::path::Path, dir: &std::path::Pa
         Err(e) => return fail(e.to_string()),
     };
     let mut lines = text.lines();
-    let Some(invariant) =
-        lines.next().and_then(|h| h.strip_prefix("# tlx-gpu trace v1: ")).and_then(|h| h.split(", invariant ").nth(1)).map(str::to_string)
-    else {
+    let Some(header) = lines.next().and_then(|h| h.strip_prefix("# tlx-gpu trace v1: ")) else {
         return fail("not a tlx-gpu trace (no v1 header)".into());
+    };
+    // None: a deadlock; Some(name): a violation of invariant name.
+    let invariant = if header.ends_with(", deadlock") {
+        None
+    } else if let Some(name) = header.split(", invariant ").nth(1) {
+        Some(name.to_string())
+    } else {
+        return fail("not a tlx-gpu trace (the v1 header names no invariant and no deadlock)".into());
     };
     let mut steps = Vec::new();
     for (n, line) in lines.enumerate() {
@@ -514,8 +526,13 @@ fn gpu_trace(base: Arc<InterpModel>, file: &std::path::Path, dir: &std::path::Pa
             Err(e) => return fail(format!("line {}: {e}", n + 2)),
         }
     }
-    if !base.invariant_names().contains(&invariant) {
-        return fail(format!("the spec has no invariant {invariant:?}"));
+    if let Some(invariant) = &invariant {
+        if !base.invariant_names().contains(invariant) {
+            return fail(format!("the spec has no invariant {invariant:?}"));
+        }
+    }
+    if invariant.is_none() && !base.check_deadlock {
+        return fail("a deadlock trace for a configuration that does not check deadlock".into());
     }
     let (m, trace) = match tlx_compile::enc::replay_gpu_trace(base, dir, &steps) {
         Ok(x) => x,
@@ -523,19 +540,38 @@ fn gpu_trace(base: Arc<InterpModel>, file: &std::path::Path, dir: &std::path::Pa
     };
     // The violation must hold on the replayed state, not only on the GPU's.
     let last = &trace.last().expect("a replayed trace is not empty").state;
-    let names = m.invariant_names().to_vec();
-    match m.check_invariants(last) {
-        Ok(Some(i)) if names.get(i) == Some(&invariant) => {}
-        Ok(other) => {
-            let got = other.and_then(|i| names.get(i).cloned());
-            return fail(format!("the replayed last state violates {got:?}, the GPU reported {invariant:?}"));
+    let outcome = match invariant {
+        Some(invariant) => {
+            let names = m.invariant_names().to_vec();
+            match m.check_invariants(last) {
+                Ok(Some(i)) if names.get(i) == Some(&invariant) => {}
+                Ok(other) => {
+                    let got = other.and_then(|i| names.get(i).cloned());
+                    return fail(format!("the replayed last state violates {got:?}, the GPU reported {invariant:?}"));
+                }
+                Err(e) => return fail(format!("checking the invariants on the replayed last state: {}", e.message)),
+            }
+            Outcome::InvariantViolated(invariant)
         }
-        Err(e) => return fail(format!("checking the invariants on the replayed last state: {}", e.message)),
-    }
+        None => {
+            use tlx_runtime::Model;
+            let mut any = false;
+            if let Err(e) = m.successors(last, &mut |_, _| {
+                any = true;
+                false
+            }) {
+                return fail(format!("evaluating the successors of the replayed last state: {}", e.message));
+            }
+            if any {
+                return fail("the replayed last state has a successor, the GPU reported a deadlock".into());
+            }
+            Outcome::Deadlock
+        }
+    };
     let depth = trace.len() as u32;
     let r = Report {
         stats: tlx_runtime::Stats { depth, ..Default::default() },
-        outcome: Outcome::InvariantViolated(invariant),
+        outcome,
         in_init: depth == 1,
         trace,
         trace_note: None,

@@ -1,8 +1,9 @@
 //! `-gpu-trace FILE DIR`: a counterexample in the GPU explorer's trace format
 //! (written here by a compiled tlx run through `TLX_GPU_TRACE_OUT`, as the
 //! GPU explorer writes it with `--trace`) is replayed on the exported layout
-//! (`TLX_GPU_EXPORT`) and reported as tlx reports the violation; a step that
-//! the model does not produce, or a wrong invariant, is refused.
+//! (`TLX_GPU_EXPORT`) and reported as tlx reports the violation or the
+//! deadlock; a step that the model does not produce, a wrong invariant, or a
+//! deadlock at a state with a successor is refused.
 
 use std::time::Duration;
 
@@ -162,4 +163,71 @@ fn export_names_the_checks_of_the_configuration() {
         let meta = std::fs::read_to_string(export.join("meta.txt")).unwrap();
         assert!(meta.lines().any(|l| l == format!("checks {want}")), "case {i}: want `checks {want}`:\n{meta}");
     }
+}
+
+/// The configuration of `SPEC` that checks deadlock and no invariant: after
+/// `Take(p)` and `Drop(p)` no action is enabled.
+const CFG_DEADLOCK: &str = "\
+CONSTANTS
+    P = {a, b}
+INIT Init
+NEXT Next
+";
+
+/// A compiled run of `CFG_DEADLOCK` that exports its layout and writes its
+/// deadlock trace in the GPU format.
+fn search_deadlock(dir: &std::path::Path) -> tlx_testkit::cli::Run {
+    std::fs::write(dir.join("G.tla"), SPEC).unwrap();
+    std::fs::write(dir.join("G.cfg"), CFG_DEADLOCK).unwrap();
+    let export = dir.join("export");
+    let trace = dir.join("d.trace");
+    run_tlx(
+        dir,
+        &["check", "G.tla", "-tlc", "-workers", "1", "-compile"],
+        &[("TLX_GPU_EXPORT", export.to_str().unwrap()), ("TLX_GPU_TRACE_OUT", trace.to_str().unwrap())],
+    )
+}
+
+#[test]
+fn replayed_deadlock_is_reported_as_the_search_reports_it() {
+    let dir = tlx_testkit::TempDir::new("gpu-trace-deadlock");
+    let s = search_deadlock(&dir);
+    assert_eq!(s.code, 11, "{}", s.text());
+    assert!(s.stdout.contains("Deadlock reached"), "{}", s.text());
+    let written = std::fs::read_to_string(dir.join("d.trace")).unwrap();
+    assert!(written.lines().next().unwrap().ends_with(", deadlock"), "{written}");
+
+    let r = run_tlx(&dir, &["check", "G.tla", "-compile", "-gpu-trace", "d.trace", "export"], &[]);
+    assert_eq!(r.code, 11, "{}", r.text());
+    assert!(r.stdout.contains("Error: Deadlock reached."), "{}", r.text());
+    let (want, got) = (behavior(&s.stdout), behavior(&r.stdout));
+    assert!(want.contains("State 3: <Drop("), "{want}");
+    assert_eq!(got, want, "replayed trace differs from the search's");
+}
+
+/// A deadlock trace cut before its last state ends in a state that has a
+/// successor: refused, with no report of a deadlock.
+#[test]
+fn a_deadlock_at_a_state_with_a_successor_is_refused() {
+    let dir = tlx_testkit::TempDir::new("gpu-trace-not-deadlocked");
+    search_deadlock(&dir);
+    let written = std::fs::read_to_string(dir.join("d.trace")).unwrap();
+    let lines: Vec<&str> = written.lines().collect();
+    std::fs::write(dir.join("cut.trace"), lines[..lines.len() - 1].join("\n") + "\n").unwrap();
+    let r = run_tlx(&dir, &["check", "G.tla", "-compile", "-gpu-trace", "cut.trace", "export"], &[]);
+    assert_eq!(r.code, 255, "{}", r.text());
+    assert!(r.text().contains("has a successor, the GPU reported a deadlock"), "{}", r.text());
+    assert!(!r.stdout.contains("Deadlock reached"), "{}", r.text());
+}
+
+/// A deadlock trace replayed against a configuration that does not check
+/// deadlock is refused.
+#[test]
+fn a_deadlock_trace_needs_a_configuration_that_checks_deadlock() {
+    let dir = tlx_testkit::TempDir::new("gpu-trace-deadlock-unchecked");
+    search_deadlock(&dir);
+    std::fs::write(dir.join("G.cfg"), CFG).unwrap();
+    let r = run_tlx(&dir, &["check", "G.tla", "-compile", "-gpu-trace", "d.trace", "export"], &[]);
+    assert_eq!(r.code, 255, "{}", r.text());
+    assert!(r.text().contains("does not check deadlock"), "{}", r.text());
 }
